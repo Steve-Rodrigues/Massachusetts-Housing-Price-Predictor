@@ -265,12 +265,38 @@ def drop_land(data):
 
 
 #Dropping duplicate listings (same house scraped twice, ex: listed under both Hyannis and Hyannis Pt)
-#lat/lon alone isnt enough since imputed lat/lon is the region median and condos in the same building share a location, so also match on the house itself
+#dont match on region or lat/lon: the same house can be listed under two regions, and one copy may have real coords while the other got the region median
+#so match on the house itself instead. sqft_lot is left out too since one copy can list the lot and the other leave it blank
 def drop_duplicates(data):
-    dup_cols = ['lat','lon','region','nearby_cities','beds','baths','sqft','price']
+    dup_cols = ['property_type','beds','baths','sqft','price','year_built']
     dups = data.duplicated(subset=dup_cols, keep='first')
     print(dups.sum(), 'duplicate listings dropped')
     data = data[~dups]
+    return data
+
+
+#Dropping investment/commercial properties, they are not really houses
+#single families with over 15 beds are lodging or dorm-style buildings, not luxury homes
+#multi families with over 12 beds AND over 4 baths are usually 5+ units, which is legally commercial
+#(the baths check keeps big 2-4 unit homes like triple deckers that have lots of beds but few baths)
+def drop_investment_properties(data):
+    over_single = (data['property_type'] == 'single family') & (data['beds'] > 15)
+    over_multi = (data['property_type'] == 'multi family') & (data['beds'] > 12) & (data['baths'] > 4)
+    print((over_single | over_multi).sum(), 'investment properties dropped')
+    data = data[~(over_single | over_multi)]
+    return data
+
+
+#Dropping big buildings that are commercial or junk entries, not houses
+#over 5000 sqft with no beds or no baths (ex: 27,000 sqft Holyoke building with 0 baths)
+#or over 5000 sqft for under $40/sqft (ex: 16,668 sqft "single family" for $270k), no real house that big is that cheap
+def drop_junk_buildings(data):
+    big = data['sqft'] > 5000
+    no_rooms = (data['beds'].fillna(0) == 0) | (data['baths'].fillna(0) == 0)
+    too_cheap = (data['price'] / data['sqft']) < 40
+    junk = big & (no_rooms | too_cheap)
+    print(junk.sum(), 'junk big buildings dropped')
+    data = data[~junk]
     return data
 
 
@@ -710,6 +736,8 @@ def clean_data(data):
     data = impute_lat_lon(data)
     data = drop_land(data)
     data = drop_duplicates(data)
+    data = drop_investment_properties(data)
+    data = drop_junk_buildings(data)
     data = encode_interior_features(data)
     data = encode_appliances(data)
     data = encode_other_rooms(data)
