@@ -1,5 +1,6 @@
 import ast #this will allow us to turn the string into python dicts because it interprets them how they look
 import io
+import os
 import re
 from collections import Counter
 
@@ -35,6 +36,8 @@ def clean_sqft_lot(data):
 def clean_sqft(data):
     sqft = data['sqft'].copy() #grabbing a copy of column
     data['sqft'] = pd.to_numeric(sqft.str.replace(',',''),errors='coerce')
+    #99990/99999 are placeholder values and anything under 100 sqft is junk (ex: "1"), so mark as NaN so impute_sqft fills them later
+    data.loc[(data['sqft'] < 100) | (data['sqft'] >= 99990) | (data['sqft'] == 9999), 'sqft'] = np.nan
     return data
 
 
@@ -55,6 +58,14 @@ def clean_payment_and_price(data):
     #since they are correlated im going to save it for another possible target later on but drop from features because of leakage
     est_payments = data['estimated_monthly_payment']
     data = data.drop(columns=['estimated_monthly_payment'])
+    return data
+
+
+#Dropping houses with impossible prices (anything under $25k is a junk entry, not a real sale price). Price is the target so drop the rows instead of imputing
+def drop_low_price(data):
+    low_price = data['price'] < 25000
+    print(low_price.sum(), 'rows dropped for price under $25k')
+    data = data[~low_price]
     return data
 
 
@@ -81,9 +92,11 @@ def clean_year_built(data):
 
 
 #Parking total spaces-- taking out the unrealistic values
+#over 20 spaces is impossible for a single house/condo (condos were listing the whole complex's lot), but big multi family buildings can really have that many
 def clean_parking_total_spaces(data):
     parking_totals = data['parking_total_spaces']
-    data['parking_total_spaces'] = np.where(data['parking_total_spaces']>=99,np.nan,parking_totals)
+    too_many = (parking_totals > 20) & (data['property_type'] != 'multi family')
+    data['parking_total_spaces'] = np.where(too_many | (parking_totals >= 99), np.nan, parking_totals)
     return data
 
 
@@ -136,7 +149,7 @@ def drop_price_per_sqft(data):
 
 
 #Creating the latitude and longtitude features using the US Census geocoding API
-def geocode_addresses(data):
+def geocode_addresses(data, use_cache=True):
     #remove unit text like "FLOOR 3" / "UNIT 2B" that causes no-matches
     addr = data['address'].str.replace(r'\s+(FLOOR|UNIT|APT|STE|#)\s*\S+', '', regex=True, case=False)
 
@@ -147,21 +160,26 @@ def geocode_addresses(data):
     batch = pd.concat([data.index.to_series().rename('id'), parts], axis=1).dropna(subset=['street'])
     print(len(batch), "addresses to send")
 
-    csv_bytes = batch.to_csv(index=False, header=False).encode()
-
-    #send it
-    r = requests.post(
-        "https://geocoding.geo.census.gov/geocoder/locations/addressbatch",
-        files={"addressFile": ("batch.csv", csv_bytes, "text/csv")},
-        data={"benchmark": "Public_AR_Current"},
-        timeout=900,   # can take several minutes
-    )
-    print(r.status_code)
-
-    # 5. read the response (no header row)
     cols = ["id", "input_addr", "match", "match_type", "matched_addr", "coords", "tiger_id", "side"]
-    geo = pd.read_csv(io.StringIO(r.text), header=None, names=cols, dtype=str)
-    geo.to_csv("census_raw_results.csv", index=False)   # save right away
+    cache = "census_raw_results.csv"
+    #the API call takes several minutes, so reuse the saved results if we already have them
+    #(ids are the row index from housing.csv, so delete this file if housing.csv ever changes)
+    if use_cache and os.path.exists(cache):
+        print("using cached geocode results from", cache)
+        geo = pd.read_csv(cache, dtype=str)
+    else:
+        csv_bytes = batch.to_csv(index=False, header=False).encode()
+        #send it
+        r = requests.post(
+            "https://geocoding.geo.census.gov/geocoder/locations/addressbatch",
+            files={"addressFile": ("batch.csv", csv_bytes, "text/csv")},
+            data={"benchmark": "Public_AR_Current"},
+            timeout=900,   # can take several minutes
+        )
+        print(r.status_code)
+        #read the response (no header row)
+        geo = pd.read_csv(io.StringIO(r.text), header=None, names=cols, dtype=str)
+        geo.to_csv(cache, index=False)   # save right away
 
     #split "lon,lat" into numbers and merge back by id
     geo[["lon", "lat"]] = geo["coords"].str.split(",", expand=True).astype(float)   # lon comes FIRST
@@ -178,7 +196,7 @@ def drop_match(data):
 
 
 #retrying the addresses that still need coordinates and filling the missing lat/lon with what we get back
-def geocode_retry(data):
+def geocode_retry(data, use_cache=True):
     cols = ["id", "input_addr", "match", "match_type", "matched_addr", "coords", "tiger_id", "side"]
     need = data['lat'].isna() & data['address'].notna()
 
@@ -190,13 +208,19 @@ def geocode_retry(data):
     retry = pd.concat([addr2.index.to_series().rename('id'), parts2], axis=1).dropna(subset=['street'])
     print(len(retry), "addresses to send")
 
-    r2 = requests.post(
-        "https://geocoding.geo.census.gov/geocoder/locations/addressbatch",
-        files={"addressFile": ("retry.csv", retry.to_csv(index=False, header=False).encode(), "text/csv")},
-        data={"benchmark": "Public_AR_Current"},
-        timeout=900,
-    )
-    geo2 = pd.read_csv(io.StringIO(r2.text), header=None, names=cols, dtype=str)
+    cache = "census_retry_results.csv"
+    if use_cache and os.path.exists(cache):
+        print("using cached retry results from", cache)
+        geo2 = pd.read_csv(cache, dtype=str)
+    else:
+        r2 = requests.post(
+            "https://geocoding.geo.census.gov/geocoder/locations/addressbatch",
+            files={"addressFile": ("retry.csv", retry.to_csv(index=False, header=False).encode(), "text/csv")},
+            data={"benchmark": "Public_AR_Current"},
+            timeout=900,
+        )
+        geo2 = pd.read_csv(io.StringIO(r2.text), header=None, names=cols, dtype=str)
+        geo2.to_csv(cache, index=False)
     print(geo2['match'].value_counts())
 
     #now fill the missing values in the data df using what we just got; but first give geo2 the index again
@@ -232,11 +256,21 @@ def impute_lat_lon(data):
 
 #Dropping vacant land listings
 def drop_land(data):
-    #land = no beds, no sqft, and 0 or missing baths
-    land = data['beds'].isna() & data['sqft'].isna() & (data['baths'].fillna(0) == 0)
+    #land = no beds (missing or 0), no sqft, and 0 or missing baths
+    land = (data['beds'].fillna(0) == 0) & data['sqft'].isna() & (data['baths'].fillna(0) == 0)
     print(land.sum(), 'land listings dropped')
     data = data[~land]
     print(len(data), 'rows left')
+    return data
+
+
+#Dropping duplicate listings (same house scraped twice, ex: listed under both Hyannis and Hyannis Pt)
+#lat/lon alone isnt enough since imputed lat/lon is the region median and condos in the same building share a location, so also match on the house itself
+def drop_duplicates(data):
+    dup_cols = ['lat','lon','region','nearby_cities','beds','baths','sqft','price']
+    dups = data.duplicated(subset=dup_cols, keep='first')
+    print(dups.sum(), 'duplicate listings dropped')
+    data = data[~dups]
     return data
 
 
@@ -473,11 +507,34 @@ def impute_parking_garage_spaces(data):
     return data
 
 
-#Cleaning up the states: dropping the NY houses
-def drop_ny(data):
-    ny_rows = (data['address'].str.contains('NY')) & (data['address'].notna())
-    data = data[~ny_rows]
+#Cleaning up the states: dropping any house not from MA
+#also need to drop one stray house from outside the country
+def keep_ma_only(data):
+    #gets rid of the non MA addresses
+    adds = data['address'].copy()
+    ma_rows = adds.str.contains(r', \s*MA\b',na=False) #gets all MA rows
+    #now need to filter by the nearby cities for the no address rows
+    ma_groups = [
+    'Arlington; Cambridge; Everett; Framingham; Lowell',
+    'Cambridge; Everett; Framingham; Lowell; Malden',
+    'Boston; Chelsea; Revere; Winthrop',
+    'Abington; Bridgewater; Brockton; Hingham; Marshfield',
+    'Braintree; Brookline; Franklin; Needham; Norwood',
+    'Barnstable; Bourne; Brewster; Chatham; Dennis',
+    'Andover; Beverly; Haverhill; Lawrence; Lynn',
+    'Fitchburg; Gardner; Grafton; Holden; Leominster',
+    'Agawam; Chicopee; East Longmeadow; Holyoke; Longmeadow',
+    'Adams; Cheshire; Dalton; Great Barrington; Lee',
+    'Attleboro; Dartmouth; Easton; Fall River; Mansfield',
+    'Nantucket',
+    'Buckland; Conway; Greenfield; Leverett; Montague',
+    'Aquinnah; Chilmark; Edgartown; Gosnold; Oak Bluffs',
+    'Amherst; Belchertown; Easthampton; Granby; Hadley',
+    ] #all the cities that are in MA
+    no_add_ma_city = (data['address'].isna()) & (data['nearby_cities'].isin(ma_groups))
+    data = data[ma_rows | no_add_ma_city]
     return data
+    
 
 
 #Property history: turn each event into a dict, then get the last sold price, last sold year, number times sold, number price changes
@@ -511,6 +568,8 @@ def history_features(house):
     #will be empty if no previous sellings of the house
     if len(keep_sold) >= 1:
         last_price = keep_sold[0]['price'] #last price
+        #sales under $10k ($1, $100, etc) are family/trust transfers, not real market sales, so treat the price as unknown
+        if last_price < 10000: last_price = np.nan
         last_year = keep_sold[0]['date'].year #last year
         num_sold = len(keep_sold) #length is number of sellings
         never_sold = 0 # at least once
@@ -633,6 +692,8 @@ def clean_data(data):
     data = clean_sqft_lot(data)
     data = clean_sqft(data)
     data = clean_payment_and_price(data)
+    data = drop_low_price(data)
+    data = keep_ma_only(data)
     data = clean_property_type(data)
     data = clean_price_per_sqft(data)
     data = clean_year_built(data)
@@ -648,6 +709,7 @@ def clean_data(data):
     data = geocode_retry(data)
     data = impute_lat_lon(data)
     data = drop_land(data)
+    data = drop_duplicates(data)
     data = encode_interior_features(data)
     data = encode_appliances(data)
     data = encode_other_rooms(data)
@@ -662,7 +724,6 @@ def clean_data(data):
     data = impute_school_distances(data)
     data = impute_disaster_risks(data)
     data = impute_parking_garage_spaces(data)
-    data = drop_ny(data)
     data = add_history_features(data)
     data = drop_address(data)
     data = dist_to_boston(data)
