@@ -1,4 +1,6 @@
+import ast #this will allow us to turn the string into python dicts because it interprets them how they look
 import io
+import re
 from collections import Counter
 
 import numpy as np
@@ -478,10 +480,150 @@ def drop_ny(data):
     return data
 
 
+#Property history: turn each event into a dict, then get the last sold price, last sold year, number times sold, number price changes
+#now clean each object: turn into real dates, strip $ from prices
+def clean_histories(data):
+    #first convert each date into pandas datetime
+    data = data.apply(lambda house: [{**event, 'date': pd.to_datetime(event['date'])} for event in house])
+    #now strip anything that is not a number or a period(decimal) from the price
+    data = data.apply(lambda house: [{**event, 'price': pd.to_numeric(re.sub(r'[^\d.]','',event['price']))} for event in house])
+    return data
+
+
+#function to get the last sold price, last sold year, number times sold, number price changes
+#runs for each row in the apply for the column and builds a series and then the series are stacked into a df and we then join it onto our current df
+def history_features(house):
+    no_events = pd.Series({'last_sold_price':np.nan, 'last_sold_year': np.nan, 'num_times_sold': 0, 'num_price_changes': 0, 'never_sold': 1})
+    #if there are no events return the nan series for this house
+    if len(house) == 0: return no_events
+
+    #LAST SOLD PRICE, LAST SOLD YEAR
+    house = sorted(house, key=lambda event: event['date'], reverse=True) #sorts so the newest date is in the front
+    #need to loop through each houses events and grab only the sold objects for each house, but make sure the date is after the first listed for sale date
+    #this is because that is the current listing so the price would be leakage
+    current_date = house[0]['date']
+    for e in house:
+        if e['event'].lower() == 'listed for sale':
+            current_date = e['date']
+            break
+    keep_sold = [event for event in house if (event['date']<current_date) & (event['event'].lower()=='sold')]
+    last_price, last_year,num_sold,never_sold,num_price_changes = np.nan, np.nan,0,1,0 #will fill in below
+    #will be empty if no previous sellings of the house
+    if len(keep_sold) >= 1:
+        last_price = keep_sold[0]['price'] #last price
+        last_year = keep_sold[0]['date'].year #last year
+        num_sold = len(keep_sold) #length is number of sellings
+        never_sold = 0 # at least once
+    #NUMBER OF PRICE CHANGES
+    price_changed = [event for event in house if (event['event'].lower() == 'price change') & (event['date'] < current_date)]
+    num_price_changes = len(price_changed)
+
+    return pd.Series({
+        'last_sold_price': last_price,
+        'last_sold_year': last_year,
+        'num_times_sold': num_sold,
+        'num_price_changes': num_price_changes,
+        'never_sold': never_sold
+    })
+
+
+def add_history_features(data):
+    prop_history_list = data['property_history'].copy().fillna('').str.split(';').apply(lambda house: [h.strip() for h in house if h.strip()])
+    #now go throuh each history in each house (row) and turn them into dicts one at a time. So each house is going to be an array of python dicts for their history
+    prop_history_list = prop_history_list.apply(lambda house: [ast.literal_eval(mark) for mark in house])
+    #about half the houses have their whole history listed twice, so drop exact duplicate events (keeps order) so the counts are not doubled
+    prop_history_list = prop_history_list.apply(lambda house: list({tuple(event.items()): event for event in house}.values()))
+    prop_history_list = clean_histories(prop_history_list)
+    history_feats_df = prop_history_list.apply(history_features) #gives df back of each rows new features
+    data = data.join(history_feats_df).drop(columns='property_history') #dont need it after this
+    return data
+
+
 #dropping address before the train/test split
 def drop_address(data):
     data = data.drop(columns='address')
     return data
+
+#getting the distance to Boston in miles using lat/lon and the haversine formula
+def dist_to_boston(df):
+    # Round Boston coordinates to 4 decimals
+    LAT_BOSTON, LON_BOSTON = round(42.36124193451056, 4), round(-71.05800432497628, 4)
+
+    # Set R to 3958.8 for miles, it's Earth's radius
+    R = 3958.8
+    
+    # Copy lat/lon and convert everything to radians
+    all_lat_lon = np.radians(df[['lat', 'lon']].copy())
+    LAT_BOSTON, LON_BOSTON = np.radians(LAT_BOSTON), np.radians(LON_BOSTON)
+    
+    # Save coordinate differences in new columns so we keep original 'lat' for cosine later
+    delta_lat = all_lat_lon['lat'] - LAT_BOSTON
+    delta_lon = all_lat_lon['lon'] - LON_BOSTON
+    
+    # Take sin of (delta_lat / 2) and square it
+    sin_lat_sq = np.sin(delta_lat / 2) ** 2
+    sin_lon_sq = np.sin(delta_lon / 2) ** 2
+
+    # multiply cosine of df lat, cosine of boston lat, and the squared sin of delta lon
+    a = sin_lat_sq + (np.cos(all_lat_lon['lat']) * np.cos(LAT_BOSTON) * sin_lon_sq)
+
+    #central angle c
+    c = np.arctan2(np.sqrt(a),np.sqrt(1-a)) * 2
+    
+    #final distance
+    final_distance = R * c
+    df['distance_to_boston'] = final_distance
+    return df
+
+
+#Distance to Worcester function for central mass since its the 2nd biggest city
+def dist_to_worcester(df):
+    # Round Boston coordinates to 4 decimals
+    LAT_WORCESTER, LON_WORCESTER = round(42.26263990313221, 4), round(-71.80177893489135, 4)
+
+    # Set R to 3958.8 for miles, it's Earth's radius
+    R = 3958.8
+
+    # Copy lat/lon and convert everything to radians
+    all_lat_lon = np.radians(df[['lat', 'lon']].copy())
+    LAT_WORCESTER, LON_WORCESTER = np.radians(LAT_WORCESTER), np.radians(LON_WORCESTER)
+
+    # Save coordinate differences in new columns so we keep original 'lat' for cosine later
+    delta_lat = all_lat_lon['lat'] - LAT_WORCESTER
+    delta_lon = all_lat_lon['lon'] - LON_WORCESTER
+
+    # Take sin of (delta_lat / 2) and square it
+    sin_lat_sq = np.sin(delta_lat / 2) ** 2
+    sin_lon_sq = np.sin(delta_lon / 2) ** 2
+
+    # multiply cosine of df lat, cosine of boston lat, and the squared sin of delta lon
+    a = sin_lat_sq + (np.cos(all_lat_lon['lat']) * np.cos(LAT_WORCESTER) * sin_lon_sq)
+
+    #central angle c
+    c = np.arctan2(np.sqrt(a),np.sqrt(1-a)) * 2
+
+    #final distance
+    final_distance = R * c
+    df['distance_to_worcester'] = final_distance
+    return df
+
+
+#Adding feature for bath to bed ratio-- number beds / number baths per house
+def bath_to_bed(data):
+    beds = data['beds']
+    baths = data['baths']
+    ratios = np.where((beds.notna() & baths.notna()) & (beds != 0), baths/beds, np.nan)
+    data['bath_bed_ratio'] = ratios
+    return data
+
+
+#Land to house sqft feature (uses sqft_lot and sqft). Trying to find relationship between the amount of land someone has and the size of their house
+def lot_to_sqft(df):
+    lots = df['sqft_lot']
+    sqft = df['sqft']
+    ratios = np.where((lots.notna() & sqft.notna()) & (sqft != 0), lots/sqft, np.nan)
+    df['lot_sqft_ratio'] = ratios
+    return df
 
 
 #runs every cleaning/encoding step in the same order as the notebook
@@ -521,5 +663,10 @@ def clean_data(data):
     data = impute_disaster_risks(data)
     data = impute_parking_garage_spaces(data)
     data = drop_ny(data)
+    data = add_history_features(data)
     data = drop_address(data)
+    data = dist_to_boston(data)
+    data = dist_to_worcester(data)
+    data = bath_to_bed(data)
+    data = lot_to_sqft(data)
     return data
