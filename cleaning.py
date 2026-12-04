@@ -711,6 +711,12 @@ def lot_to_sqft(df):
     return df
 
 
+#capping my prices at 30 million dollars because much more than that is very uncommon
+def drop_high_prices(df):
+    above_30 = df['price']>30000000
+    df = df[~above_30]
+    return df
+
 #runs every cleaning/encoding step in the same order as the notebook
 def clean_data(data):
     data = data.copy() #using a copy of the df
@@ -719,6 +725,7 @@ def clean_data(data):
     data = clean_sqft(data)
     data = clean_payment_and_price(data)
     data = drop_low_price(data)
+    data = drop_high_prices(data)
     data = keep_ma_only(data)
     data = clean_property_type(data)
     data = clean_price_per_sqft(data)
